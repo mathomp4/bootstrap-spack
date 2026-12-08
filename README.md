@@ -273,18 +273,25 @@ When you use `--sandbox <directory>`, everything goes into that directory:
 
 ```
 <sandbox>/
-├── spack-mathomp4/              # Spack repository
-├── spack-packages-mathomp4/     # spack-packages repository
-├── geosesm-spack/               # geosesm-spack repository
-├── .spack/                      # User configuration (instead of ~/.spack)
-│   ├── config.yaml
-│   ├── packages.yaml            # externals + optional packages:all:target
-│   ├── repos.yaml
-│   └── concretizer.yaml
-└── spack-envs/                  # Environments
+├── spack-mathomp4/                  # Spack repository (self-isolated via `spack isolate --self`)
+│   ├── etc/spack/isolate/
+│   │   ├── include.yaml             # Redirects user scope & disables ~/.spack migration
+│   │   └── user/                    # User configuration (instead of ~/.config/spack)
+│   │       ├── config.yaml
+│   │       ├── packages.yaml        # externals + optional packages:all:target
+│   │       ├── repos.yaml
+│   │       └── concretizer.yaml
+│   └── isolate/                     # Installs, downloads, bootstrap, stages, caches
+├── spack-packages-mathomp4/         # spack-packages repository
+├── geosesm-spack/                   # geosesm-spack repository
+└── spack-envs/                      # Environments
     └── geos-gcc15-py312/
         └── spack.yaml
 ```
+
+Because sandbox mode runs `spack isolate --self` immediately after cloning Spack:
+- User configuration files live in `<spack_root>/etc/spack/isolate/user/` as a clean 1:1 mirror of `~/.config/spack/`, making it easy to inspect or compare against a normal setup (e.g., `diff -ru ~/.config/spack <sandbox>/spack/etc/spack/isolate/user`).
+- Runtime data (installs, downloads, bootstrap store, stages, and caches) lives separately in `<spack_root>/isolate/`.
 
 ### Using Sandbox Mode
 
@@ -306,15 +313,16 @@ The script will output instructions like:
 
 ```
 To enable Spack in this shell:
-  export SPACK_USER_CONFIG_PATH="/Users/username/spack-testing/.spack"
-  source "/Users/username/spack-testing/spack-official/share/spack/setup-env.sh"
+  source "/Users/username/spack-testing/spack/share/spack/setup-env.sh"
+
+Note: This sandbox instance is self-isolated via `spack isolate --self`
+      (no SPACK_* environment variables are needed).
 ```
 
-Follow these instructions, then use Spack normally:
+Follow these instructions, then use Spack normally (`spack isolate --self` automatically isolates config, installs, downloads, bootstrap, and caches inside the sandbox Spack prefix):
 
 ```bash
-export SPACK_USER_CONFIG_PATH="$HOME/spack-testing/.spack"
-source "$HOME/spack-testing/spack-official/share/spack/setup-env.sh"
+source "$HOME/spack-testing/spack/share/spack/setup-env.sh"
 spack env list
 spack env activate -p geos-gcc15-py312
 spack concretize
@@ -561,8 +569,7 @@ spack load geosgcm-deps
 # Test environment creation
 ./bootstrap_spack.py --sandbox /tmp/test-spack --spack fork --fork myusername env-create --auto-name --compiler gcc@15
 
-# Use it
-export SPACK_USER_CONFIG_PATH="/tmp/test-spack/.spack"
+# Use it (self-isolated via `spack isolate --self`, no SPACK_* env vars needed)
 source "/tmp/test-spack/spack-myusername/share/spack/setup-env.sh"
 spack env activate -p geos-gcc15
 spack concretize
@@ -721,10 +728,11 @@ The script intelligently sets the `unify` strategy:
 
 ### "No environments" when running `spack env list`
 
-Make sure you've set the config path (in sandbox mode):
+Make sure you've sourced the sandbox's `setup-env.sh` and (for `--sandbox` builds) that `<spack_root>/etc/spack/isolate/include.yaml` exists:
 
 ```bash
-export SPACK_USER_CONFIG_PATH="$HOME/spack-testing/.spack"
+source "$HOME/spack-testing/spack/share/spack/setup-env.sh"
+ls "$HOME/spack-testing/spack/etc/spack/isolate/include.yaml"
 ```
 
 ### Concretization takes forever (>5 minutes)

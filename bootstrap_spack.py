@@ -38,7 +38,8 @@ SANDBOX MODE:
 
   This will install:
     - Spack repos:      <sandbox>/spack, <sandbox>/spack-packages, etc.
-    - User config:      <sandbox>/.spack (instead of ~/.spack)
+    - User config:      <spack_root>/etc/spack/isolate/user (via `spack isolate --self`)
+    - Data/state/cache: <spack_root>/isolate
     - Environments:     <sandbox>/spack-envs
 
   Useful for testing changes without affecting your main Spack installation.
@@ -148,14 +149,20 @@ EXTERNAL_FIND_EXCLUDES = [
 DEFAULT_SPEC = "geosgcm-deps"
 
 
-def spack_user_cfg_dir_from_env(sandbox: Path | None = None) -> Path:
+def spack_user_cfg_dir_from_env(spack_root: str | None = None, sandbox: Path | None = None) -> Path:
     """Return the user config directory path without invoking spack."""
     if sandbox:
-        return sandbox / ".spack"
-    cfg = os.environ.get("SPACK_USER_CONFIG_PATH")
-    if cfg:
-        return Path(cfg)
-    return Path.home() / ".spack"
+        if not spack_root:
+            raise ValueError("spack_root is required when sandbox is set")
+        return Path(spack_root) / "etc" / "spack" / "isolate" / "user"
+    for var in ("SPACK_CONFIG_HOME", "SPACK_USER_CONFIG_PATH"):
+        cfg = os.environ.get(var)
+        if cfg:
+            return Path(cfg).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg).expanduser() / "spack"
+    return Path.home() / ".config" / "spack"
 
 
 def resolve_concrete_compiler_spec(spec: str, packages_yaml: Path | None = None) -> str:
@@ -715,9 +722,11 @@ def print_minimal_advice(
     eprint("Spack bootstrap complete.")
     eprint("")
     eprint("To enable Spack in this shell:")
-    if sandbox:
-        eprint(f'  export SPACK_USER_CONFIG_PATH="{sandbox / ".spack"}"')
     eprint(f'  source "{spack_root}/share/spack/setup-env.sh"')
+    if sandbox:
+        eprint("")
+        eprint("Note: This sandbox instance is self-isolated via `spack isolate --self`")
+        eprint("      (no SPACK_* environment variables are needed).")
     eprint("")
     if env_name:
         if spec:
@@ -1137,27 +1146,45 @@ def pick_spack_interactive() -> tuple[str, str | None]:
 
 def make_spack_env(sandbox: Path | None = None) -> dict[str, str]:
     """Create environment dict for running spack commands."""
-    env = {}
-    if sandbox:
-        env["SPACK_USER_CONFIG_PATH"] = str(sandbox / ".spack")
-    return env
+    return {}
 
 
-def spack_bash_prefix(spack_root: str, env_vars: dict | None = None) -> str:
+def spack_bash_prefix(
+    spack_root: str, env_vars: dict | None = None, *, sandbox: Path | None = None
+) -> str:
     # Using bash -lc so we can source setup-env.sh.
     # Unset SPACK_ENV and SPACK_CONCRETE_ENV_DIR as a defensive measure — main()
     # already rejects runs where SPACK_ENV is set, but unset here guards against
     # any future code paths that invoke subprocesses without going through main().
-    prefix = "unset SPACK_ENV SPACK_CONCRETE_ENV_DIR && "
+    unset_vars = ["SPACK_ENV", "SPACK_CONCRETE_ENV_DIR"]
+    if sandbox:
+        unset_vars.extend(
+            [
+                "SPACK_CONFIG_HOME",
+                "SPACK_USER_CONFIG_PATH",
+                "SPACK_DATA_HOME",
+                "SPACK_STATE_HOME",
+                "SPACK_CACHE_HOME",
+                "SPACK_USER_CACHE_PATH",
+                "SPACK_DISABLE_LOCAL_CONFIG",
+            ]
+        )
+    prefix = f"unset {' '.join(unset_vars)} && "
     if env_vars:
         for key, val in env_vars.items():
             prefix += f"export {key}={shlex.quote(str(val))} && "
     return f"{prefix}source {shlex.quote(spack_root)}/share/spack/setup-env.sh"
 
 
-def spack_cmd(spack_root: str, args: Sequence[str], env_vars: dict | None = None) -> str:
+def spack_cmd(
+    spack_root: str,
+    args: Sequence[str],
+    env_vars: dict | None = None,
+    *,
+    sandbox: Path | None = None,
+) -> str:
     # Return a bash -lc string that runs spack with given args.
-    return f"{spack_bash_prefix(spack_root, env_vars)} && spack {' '.join(shlex.quote(a) for a in args)}"
+    return f"{spack_bash_prefix(spack_root, env_vars, sandbox=sandbox)} && spack {' '.join(shlex.quote(a) for a in args)}"
 
 
 def spack_run(
@@ -1171,7 +1198,7 @@ def spack_run(
 ) -> subprocess.CompletedProcess:
     env_vars = make_spack_env(sandbox)
     return run_bash(
-        spack_cmd(spack_root, args, env_vars),
+        spack_cmd(spack_root, args, env_vars, sandbox=sandbox),
         dry_run=dry_run,
         check=check,
         stream_output=stream_output,
@@ -1189,7 +1216,7 @@ def spack_user_cfg_dir(spack_root: str, *, dry_run: bool, sandbox: Path | None =
     )
     if dry_run:
         # Best guess; used only for printing in dry-run mode
-        return (sandbox / ".spack") if sandbox else (Path.home() / ".spack")
+        return spack_user_cfg_dir_from_env(spack_root=spack_root, sandbox=sandbox)
     if r.returncode != 0:
         raise SystemExit(
             "ERROR: couldn't determine user config dir (spack config edit --print-file config failed)"
@@ -1206,6 +1233,17 @@ def ensure_spack(
     spack_root: str, spack_repo: str, *, dry_run: bool, sandbox: Path | None = None
 ) -> None:
     git_clone_if_missing(f"git@github.com:{spack_repo}.git", Path(spack_root), dry_run=dry_run)
+    if sandbox:
+        # Must run before any other `spack` command so Spack skips ~/.spack migration
+        # and redirects user config + data/state/cache into the sandbox Spack prefix.
+        isolate_include = Path(spack_root) / "etc" / "spack" / "isolate" / "include.yaml"
+        if isolate_include.exists():
+            eprint(f"==> Sandbox Spack instance already isolated: {isolate_include.parent}")
+        else:
+            eprint(f"==> Isolating sandbox Spack instance (spack isolate --self) in {spack_root}")
+            spack_run(
+                spack_root, ["isolate", "--self"], dry_run=dry_run, check=True, sandbox=sandbox
+            )
     r = spack_run(spack_root, ["--version"], dry_run=dry_run, check=False, sandbox=sandbox)
     if dry_run:
         eprint("==> Spack available: spack")
@@ -1235,7 +1273,7 @@ def ensure_repos(
         "git@github.com:GMAO-SI-Team/geosesm-spack.git", geosesm_dir, dry_run=dry_run
     )
 
-    user_cfg = spack_user_cfg_dir_from_env(sandbox)
+    user_cfg = spack_user_cfg_dir_from_env(spack_root=spack_root, sandbox=sandbox)
     if dry_run:
         eprint(f"[dry-run] would mkdir {user_cfg}")
     else:
@@ -1362,7 +1400,7 @@ print("ok")
 
         env_vars = make_spack_env(sandbox)
         proc = run_bash(
-            f"{spack_bash_prefix(spack_root, env_vars)} && spack python {shlex.quote(tmp_path)}",
+            f"{spack_bash_prefix(spack_root, env_vars, sandbox=sandbox)} && spack python {shlex.quote(tmp_path)}",
             dry_run=dry_run,
             check=False,
         )
@@ -1465,7 +1503,7 @@ def ensure_config(
             spack_root, dry_run=dry_run, brew_prefix=brew_prefix, sandbox=sandbox
         )
 
-    user_cfg = spack_user_cfg_dir_from_env(sandbox)
+    user_cfg = spack_user_cfg_dir_from_env(spack_root=spack_root, sandbox=sandbox)
     if dry_run:
         eprint(f"[dry-run] would mkdir {user_cfg}")
     else:
@@ -1610,7 +1648,9 @@ def create_env(
     # Spack v1 requires fortran/c/cxx compiler references in specs to be concrete or external;
     # a partial version is treated as a range and fails with:
     #   "Only external, or concrete, compilers are allowed for the fortran language"
-    packages_yaml_path = spack_user_cfg_dir_from_env(sandbox) / "packages.yaml"
+    packages_yaml_path = (
+        spack_user_cfg_dir_from_env(spack_root=spack_root, sandbox=sandbox) / "packages.yaml"
+    )
     if c_spec:
         c_spec = resolve_concrete_compiler_spec(c_spec, packages_yaml_path)
     if fortran_spec:
@@ -1823,10 +1863,7 @@ def fetch_env_sources(
         except subprocess.CalledProcessError:
             if attempt == fetch_retries:
                 raise
-            eprint(
-                f"==> Fetch attempt {attempt}/{fetch_retries} failed; "
-                "retrying missing sources"
-            )
+            eprint(f"==> Fetch attempt {attempt}/{fetch_retries} failed; retrying missing sources")
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -2108,7 +2145,9 @@ def main(argv: list[str]) -> int:
     eprint(f"  SPACKPACKAGES_REPO  = {layout['spack_packages_repo']}")
     eprint(f"  SPACKPACKAGES_DIR   = {spack_packages_dir}")
     if sandbox:
-        eprint(f"  USER_CONFIG         = {sandbox / '.spack'}")
+        eprint("  ISOLATE_MODE        = spack isolate --self")
+        eprint(f"  USER_CONFIG         = {Path(spack_root) / 'etc' / 'spack' / 'isolate' / 'user'}")
+        eprint(f"  ISOLATE_DATA        = {Path(spack_root) / 'isolate'}")
         eprint(f"  ENVIRONMENTS_ROOT   = {sandbox / 'spack-envs'}")
 
     cmd = args.cmd

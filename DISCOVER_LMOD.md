@@ -7,17 +7,16 @@ larger default Spack tree and avoids adding unnecessary dependency modules to
 
 ## Paths
 
-Set these paths to match the sandbox used for the build:
+Set these paths to match the sandbox used for the build (note that `--sandbox` uses `spack isolate --self`, so no `SPACK_USER_CONFIG_PATH` is needed and installs/caches live under `$SPACK_ROOT/isolate`):
 
 ```bash
 export SANDBOX=/discover/nobackup/projects/gmao/SIteam/Grads-from-Spack
 export SPACK_ROOT="$SANDBOX/spack"
-export SPACK_USER_CONFIG_PATH="$SANDBOX/.spack"
 export GRADS_LMOD_ROOT="$SANDBOX/spack/share/spack/lmod-grads"
 ```
 
 For a GrADS-only Spack installation, make this the `default` module set. The
-configuration belongs in `$SANDBOX/.spack/modules.yaml`, not in the
+configuration belongs in `$SPACK_ROOT/etc/spack/isolate/user/modules.yaml`, not in the
 environment's `spack.yaml`:
 
 ```yaml
